@@ -18,6 +18,15 @@ MODEL_PRICING: dict[str, TokenPricing] = {
     "openai/gpt-5.5": TokenPricing(None, None),
     "anthropic/claude-opus-4.8-fast": TokenPricing(None, None),
     "deepseek/deepseek-v4-pro": TokenPricing(None, None),
+    "z-ai/glm-5.2": TokenPricing(0.49, 1.54),
+    "moonshotai/kimi-k2.6": TokenPricing(0.5795, 2.44),
+    "deepseek/deepseek-v4-pro-0813": TokenPricing(0.435, 0.87),
+    "deepseek/deepseek-v4-flash-0731": TokenPricing(0.08, 0.18),
+    "minimax/minimax-m3": TokenPricing(0.30, 1.20),
+    "qwen/qwen3.7-max": TokenPricing(1.475, 4.425),
+    "thinkingmachines/inkling": TokenPricing(0.95, 4.05),
+    "meituan/longcat-2.0": TokenPricing(0.30, 1.20),
+    "google/gemini-3.1-pro-preview": TokenPricing(2.00, 12.00),
 }
 
 

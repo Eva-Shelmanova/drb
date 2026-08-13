@@ -12,3 +12,8 @@ venv/
 
 # OS
 .DS_Store
+
+# Scoring / runner logs (noisy; scores and runs are kept)
+**/scoring_*_log.txt
+**/*_log.txt
+**/__pycache__/

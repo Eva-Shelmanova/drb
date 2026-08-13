@@ -175,7 +175,14 @@ def _execute_single(
             last_error = str(exc)
             return _failed_result(task, last_error, status="error_truncated")
 
-        time.sleep(backoff_seconds * (2 ** attempt))
+        # Without this the loop is silent, and because the delay doubles each time
+        # a task can sit for tens of minutes looking indistinguishable from a hang.
+        delay = backoff_seconds * (2 ** attempt)
+        print(
+            f"      retry {attempt + 1}/{retries} in {delay:.0f}s | {last_error[:160]}",
+            flush=True,
+        )
+        time.sleep(delay)
 
     return _failed_result(task, last_error)
 

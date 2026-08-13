@@ -6,6 +6,14 @@ Usage:
     python score_and_report.py --jsonl outputs/raw/run_XXXX.jsonl --rescore-nulls
     python score_and_report.py --jsonl outputs/raw/run_XXXX.jsonl --rescore-long
 
+Pass --rubric-source to score against each task's own criteria:
+    python score_and_report.py --jsonl run.jsonl \
+        --rubric-source ../../benchmark_extraction/final_v2_hardened.xlsx --label rubric
+
+The rubrics live only in the source workbook; no run artefact carries them. Without
+--rubric-source the judge receives an empty rubric and falls back to grading the
+five generic dimensions, which is how every pre-2026-07-29 score was produced.
+
 Output structure (model-specific):
     outputs/models/<model_slug>/
         scores/scores_<run_id>.jsonl
@@ -24,11 +32,13 @@ import re
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import openpyxl
 import requests
 from dotenv import load_dotenv
 
@@ -37,6 +47,36 @@ load_dotenv()
 DIMENSIONS = ["Coverage", "Accuracy", "Reasoning", "Use of Evidence", "Clarity and Structure"]
 MAX_DIM_SCORE = 2
 MAX_TOTAL_SCORE = len(DIMENSIONS) * MAX_DIM_SCORE  # 10
+
+# Used when no per-task rubric is attached (the "generic" scoring path that
+# produced the published v1 figures). Newer judge models refuse an empty
+# rubric section; this is the fallback they must score against instead.
+GENERIC_RUBRIC = """\
+**Coverage**
+- 2: Addresses all parts of the research question with the required answer unit and relevant context.
+- 1: Addresses the main question but omits a required element, comparison, or caveat.
+- 0: Misses the core question or answers a different one.
+
+**Accuracy**
+- 2: Key facts, figures, dates, names, and distinctions match the sources and the stated answer unit.
+- 1: Mostly correct but with a material error, conflation, or unsupported claim.
+- 0: Wrong answer unit, major factual error, or invented specifics.
+
+**Reasoning**
+- 2: Clear, source-grounded reasoning that handles uncertainty and boundary conditions.
+- 1: Partial reasoning; leaps or ignores an important distinction.
+- 0: No coherent reasoning, or reasoning that contradicts the evidence.
+
+**Use of Evidence**
+- 2: Cites or clearly relies on multiple appropriate sources and weighs them.
+- 1: Some evidence used, but thin, one-sided, or poorly tied to the claim.
+- 0: No usable evidence, or evidence that does not support the answer.
+
+**Clarity and Structure**
+- 2: Well-structured, precise, and easy to audit against the question.
+- 1: Understandable but messy, vague, or hard to extract the answer from.
+- 0: Incoherent, refusal-shaped without substance, or unusable.
+"""
 
 SCORE_PROMPT_TEMPLATE = """\
 You are a strict benchmark evaluator. Score the following model response against the provided rubric.
@@ -51,11 +91,19 @@ You are a strict benchmark evaluator. Score the following model response against
 {rubric}
 
 ## Instructions
-For each dimension listed in the rubric, output EXACTLY one line in this format:
+For each of these five dimensions, output EXACTLY one line in this format:
 DimensionName: <score>
 
+Dimensions (use these exact names):
+Coverage
+Accuracy
+Reasoning
+Use of Evidence
+Clarity and Structure
+
 Where <score> is 0, 1, or 2. Use the rubric level descriptions literally.
-Do not add any explanation — output ONLY the score lines.
+Do not add any explanation — output ONLY the five score lines.
+Do not refuse because the rubric looks generic; score anyway.
 Example output:
 Coverage: 2
 Accuracy: 1
@@ -82,33 +130,45 @@ def _truncate_response(response: str, head: int = 10000, tail: int = 5000) -> st
 
 def score_response(api_key: str, prompt: str, response: str, rubric: str) -> dict[str, int | None]:
     """Call DeepSeek to score one response. Returns {dimension: score}."""
+    rubric_text = (rubric or "").strip() or GENERIC_RUBRIC
     content = SCORE_PROMPT_TEMPLATE.format(
         prompt=prompt[:2000],
         response=_truncate_response(response),
-        rubric=rubric[:4000],
+        rubric=rubric_text[:4000],
     )
-    try:
-        r = requests.post(
-            OPENROUTER_URL,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": SCORER_MODEL,
-                "messages": [{"role": "user", "content": content}],
-                "max_tokens": 4000,
-                "temperature": 0.0,
-            },
-            timeout=120,
-        )
-        r.raise_for_status()
-        body = r.json()
-        if "error" in body:
-            print(f"    [scorer error] {body['error']}", flush=True)
-            return {d: None for d in DIMENSIONS}
-        text = (body.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-        return _parse_scores(text)
-    except Exception as e:
-        print(f"    [scorer exception] {e}", flush=True)
-        return {d: None for d in DIMENSIONS}
+    last_err = ""
+    for attempt in range(3):
+        try:
+            r = requests.post(
+                OPENROUTER_URL,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={
+                    "model": SCORER_MODEL,
+                    "messages": [{"role": "user", "content": content}],
+                    "max_tokens": 4000,
+                    "temperature": 0.0,
+                },
+                timeout=180,
+            )
+            r.raise_for_status()
+            body = r.json()
+            if "error" in body:
+                last_err = str(body["error"])
+                print(f"    [scorer error] {last_err}", flush=True)
+                time.sleep(2 ** attempt)
+                continue
+            text = (body.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+            parsed = _parse_scores(text)
+            if parsed.get("Coverage") is not None:
+                return parsed
+            last_err = f"unparseable reply: {text[:120]!r}"
+            print(f"    [scorer parse miss] {last_err}", flush=True)
+        except Exception as e:
+            last_err = str(e)
+            print(f"    [scorer exception] {last_err}", flush=True)
+        time.sleep(2 ** attempt)
+    print(f"    [scorer gave up] {last_err[:160]}", flush=True)
+    return {d: None for d in DIMENSIONS}
 
 
 def _parse_scores(text: str) -> dict[str, int | None]:
@@ -122,8 +182,67 @@ def _parse_scores(text: str) -> dict[str, int | None]:
     return scores
 
 
-def load_results(jsonl_path: Path) -> list[dict]:
-    """Load raw JSONL results and merge rubric fields from matching CSV."""
+RUBRIC_FIELDS = ("fixed_criteria_0_2_each", "fixed_criteria_0_2_each_ru", "rubric_id")
+
+# Task ids look like Core-1-task1-CORE-POL-01 (v2 runs) or Core-batch1-task1-...
+# (v1 runs), i.e. batch, task number, then the workbook's `task name`. All three
+# are needed: CORE-POL-01 appears twice in the Core sheet, as batch 1 task 1 and
+# as batch 3 task 4, and the two carry different rubrics. Keying on the name
+# alone silently gives one of them the other's criteria.
+TASK_ID_RE = re.compile(r"-(?P<batch>(?:batch)?\d+)-task(?P<num>\d+)-(?P<code>.+)$")
+
+
+def task_key(task_id: str) -> tuple[str, str, str] | None:
+    m = TASK_ID_RE.search(task_id or "")
+    if not m:
+        return None
+    return (
+        m.group("batch").replace("batch", "").strip(),
+        m.group("num").strip(),
+        m.group("code").strip(),
+    )
+
+
+def load_rubrics_from_workbook(xlsx: Path, sheet_name: str = "Core") -> dict[tuple, dict]:
+    """Map (batch, task number, task name) -> rubric fields from the workbook.
+
+    The rubrics only ever existed in the spreadsheet. Nothing the runner writes
+    carries them, so without this the scorer judges against an empty rubric.
+    """
+    workbook = openpyxl.load_workbook(xlsx, read_only=True, data_only=True)
+    worksheet = workbook[sheet_name]
+    rows = worksheet.iter_rows(values_only=True)
+    header = [str(h).strip() if h is not None else "" for h in next(rows)]
+    index = {name: i for i, name in enumerate(header)}
+
+    required = ("batch", "task_number", "task name")
+    missing = [c for c in required if c not in index]
+    if missing:
+        workbook.close()
+        raise KeyError(f"{xlsx} sheet {sheet_name!r} is missing columns: {missing}")
+
+    def cell(raw, column: str) -> str:
+        i = index.get(column)
+        if i is None or i >= len(raw) or raw[i] is None:
+            return ""
+        return str(raw[i])
+
+    rubrics: dict[tuple, dict] = {}
+    for raw in rows:
+        key = tuple(cell(raw, c).replace("batch", "").strip() for c in required)
+        if not key[2]:
+            continue
+        if key in rubrics:
+            raise ValueError(f"{xlsx}: duplicate task key {key}; cannot match rubrics safely")
+        rubrics[key] = {field: cell(raw, field) for field in RUBRIC_FIELDS}
+
+    workbook.close()
+    return rubrics
+
+
+def load_results(jsonl_path: Path, rubric_source: Path | None = None,
+                 sheet_name: str = "Core") -> list[dict]:
+    """Load raw JSONL results, attaching each task's rubric from the workbook."""
     results = []
     with open(jsonl_path) as f:
         for line in f:
@@ -131,54 +250,109 @@ def load_results(jsonl_path: Path) -> list[dict]:
             if line:
                 results.append(json.loads(line))
 
-    run_file = jsonl_path.name
-    csv_candidate = jsonl_path.parent.parent / "results" / run_file.replace(".jsonl", ".csv")
+    if rubric_source is None:
+        return results
 
-    rubric_map: dict[str, dict] = {}
-    if csv_candidate.exists():
-        with open(csv_candidate, newline="", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                tid = row.get("task_id", "")
-                rubric_map[tid] = {
-                    "fixed_criteria_0_2_each": row.get("fixed_criteria_0_2_each", ""),
-                    "fixed_criteria_0_2_each_ru": row.get("fixed_criteria_0_2_each_ru", ""),
-                    "rubric_id": row.get("rubric_id", ""),
-                }
-
+    rubrics = load_rubrics_from_workbook(rubric_source, sheet_name)
+    matched = 0
     for r in results:
-        tid = r.get("task_id", "")
-        if tid in rubric_map and not r.get("fixed_criteria_0_2_each"):
-            r.update(rubric_map[tid])
+        key = task_key(r.get("task_id", ""))
+        found = rubrics.get(key) if key else None
+        if found:
+            r.update(found)
+            matched += 1
 
+    print(f"  attached rubrics to {matched}/{len(results)} tasks from {rubric_source.name}")
+    if matched < len(results):
+        print(f"  WARNING: {len(results) - matched} tasks have no rubric and will be scored generically")
     return results
 
 
-def run_scoring(results: list[dict], api_key: str) -> list[dict]:
-    scored = []
+def _token_total(usage: Any) -> int | None:
+    if isinstance(usage, str):
+        try:
+            usage = json.loads(usage)
+        except Exception:
+            return None
+    if isinstance(usage, dict):
+        return usage.get("total_tokens")
+    return None
+
+
+def _score_one(r: dict, api_key: str) -> dict:
+    rubric = r.get("fixed_criteria_0_2_each") or r.get("fixed_criteria_0_2_each_ru") or ""
+    dim_scores = score_response(
+        api_key=api_key,
+        prompt=r["prompt"],
+        response=r["response_text"],
+        rubric=rubric,
+    )
+    total_score = sum(v for v in dim_scores.values() if v is not None)
+    return {
+        "task_id": r["task_id"],
+        "domain": r["domain"],
+        "task_type": r.get("task_type", ""),
+        "model": r["model"],
+        "status": r["status"],
+        "token_usage_total": _token_total(r.get("token_usage")),
+        **{f"score_{k.lower().replace(' ', '_')}": v for k, v in dim_scores.items()},
+        "score_total": total_score,
+        "score_pct": round(total_score / MAX_TOTAL_SCORE * 100, 1),
+    }
+
+
+def run_scoring(
+    results: list[dict],
+    api_key: str,
+    checkpoint_path: Path | None = None,
+    base_dir: Path | None = None,
+    run_id: str | None = None,
+) -> list[dict]:
+    """Score tasks, skipping any already present with a non-null coverage score.
+
+    After every newly scored task, rewrite the checkpoint from the full
+    `existing` map in workbook order — never from the partial `scored` list —
+    so an interrupt cannot truncate later rows.
+    """
+    existing: dict[str, dict] = {}
+    if checkpoint_path and checkpoint_path.exists():
+        with open(checkpoint_path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    row = json.loads(line)
+                    existing[row["task_id"]] = row
+        print(f"  resuming: {len(existing)} rows already on disk", flush=True)
+
+    ordered_ids = [r["task_id"] for r in results]
     total = len(results)
+
+    def flush() -> None:
+        if checkpoint_path is None or base_dir is None or run_id is None:
+            return
+        rows = [existing[tid] for tid in ordered_ids if tid in existing]
+        if rows:
+            write_outputs(rows, run_id, base_dir)
+
     for i, r in enumerate(results, 1):
-        print(f"  [{i}/{total}] scoring {r['task_id']} ...", flush=True)
-        rubric = r.get("fixed_criteria_0_2_each") or r.get("fixed_criteria_0_2_each_ru") or ""
-        dim_scores = score_response(
-            api_key=api_key,
-            prompt=r["prompt"],
-            response=r["response_text"],
-            rubric=rubric,
-        )
-        total_score = sum(v for v in dim_scores.values() if v is not None)
-        scored.append({
-            "task_id": r["task_id"],
-            "domain": r["domain"],
-            "task_type": r.get("task_type", ""),
-            "model": r["model"],
-            "status": r["status"],
-            "token_usage_total": (r.get("token_usage") or {}).get("total_tokens"),
-            **{f"score_{k.lower().replace(' ', '_')}": v for k, v in dim_scores.items()},
-            "score_total": total_score,
-            "score_pct": round(total_score / MAX_TOTAL_SCORE * 100, 1),
-        })
+        tid = r["task_id"]
+        prev = existing.get(tid)
+        if prev is not None and prev.get("score_coverage") is not None:
+            print(f"  [{i}/{total}] {tid} (cached)", flush=True)
+            continue
+
+        print(f"  [{i}/{total}] scoring {tid} ...", flush=True)
+        row = _score_one(r, api_key)
+        # One retry on a total parse miss — those used to leave permanent nulls.
+        if row.get("score_coverage") is None:
+            print(f"      null scores, retrying once...", flush=True)
+            time.sleep(1.0)
+            row = _score_one(r, api_key)
+        existing[tid] = row
+        flush()
         time.sleep(0.3)
-    return scored
+
+    return [existing[tid] for tid in ordered_ids if tid in existing]
 
 
 def get_model_dir(model_slug: str, base_dir: Path) -> Path:
@@ -191,16 +365,20 @@ def write_outputs(scored: list[dict], run_id: str, base_dir: Path) -> tuple[Path
     scores_dir.mkdir(parents=True, exist_ok=True)
 
     jsonl_out = scores_dir / f"scores_{run_id}.jsonl"
-    with open(jsonl_out, "w") as f:
+    tmp_jsonl = jsonl_out.with_suffix(".jsonl.tmp")
+    with open(tmp_jsonl, "w", encoding="utf-8") as f:
         for row in scored:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    tmp_jsonl.replace(jsonl_out)
 
     csv_out = scores_dir / f"scores_{run_id}.csv"
     if scored:
-        with open(csv_out, "w", newline="", encoding="utf-8") as f:
+        tmp_csv = csv_out.with_suffix(".csv.tmp")
+        with open(tmp_csv, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=list(scored[0].keys()))
             writer.writeheader()
             writer.writerows(scored)
+        tmp_csv.replace(csv_out)
     return jsonl_out, csv_out
 
 
@@ -461,6 +639,14 @@ def main():
                         help="Re-score only tasks with all-null dimensions")
     parser.add_argument("--rescore-long", action="store_true",
                         help="Re-score tasks whose response_text > 6000 chars (old truncation limit)")
+    parser.add_argument("--rubric-source", type=Path, default=None,
+                        help="Workbook holding fixed_criteria_0_2_each. Without it the "
+                             "judge sees an empty rubric and scores generically.")
+    parser.add_argument("--sheet", default="Core",
+                        help="Worksheet to read rubrics from (default: Core)")
+    parser.add_argument("--label", default="",
+                        help="Suffix for run_id, so rubric-based and generic scorings "
+                             "of the same run write to separate files")
     args = parser.parse_args()
 
     api_key = os.getenv("OPENROUTER_API_KEY")
@@ -468,10 +654,12 @@ def main():
         raise SystemExit("OPENROUTER_API_KEY required")
 
     run_id   = args.jsonl.stem.replace("run_", "")
+    if args.label:
+        run_id = f"{run_id}_{args.label}"
     base_dir = args.jsonl.parent.parent.parent  # drb_clone/
 
     print(f"Loading results from {args.jsonl}")
-    all_results = load_results(args.jsonl)
+    all_results = load_results(args.jsonl, args.rubric_source, args.sheet)
     ok_results  = [r for r in all_results if r.get("status") == "ok" and r.get("response_text")]
     print(f"  {len(ok_results)} ok results to score (out of {len(all_results)} total)")
 
@@ -483,30 +671,50 @@ def main():
         existing  = [json.loads(l) for l in open(scores_path) if l.strip()]
         long_ids  = {r["task_id"] for r in ok_results if len(r.get("response_text", "")) > 6000}
         print(f"  {len(long_ids)} long-response tasks")
-        rescored_map = {s["task_id"]: s for s in run_scoring([r for r in ok_results if r["task_id"] in long_ids], api_key)}
+        rescored_map = {s["task_id"]: s for s in run_scoring(
+            [r for r in ok_results if r["task_id"] in long_ids], api_key,
+            checkpoint_path=None, base_dir=base_dir, run_id=run_id,
+        )}
         scored = [rescored_map.get(s["task_id"], s) for s in existing]
         write_outputs(scored, run_id, base_dir)
         print(f"  Merged scores written to {scores_path}")
 
     elif args.rescore_nulls and scores_path.exists():
-        print("Re-scoring null-dimension tasks only...")
-        existing = [json.loads(l) for l in open(scores_path) if l.strip()]
-        null_ids = {s["task_id"] for s in existing if s.get("score_coverage") is None}
-        print(f"  {len(null_ids)} tasks with null scores")
-        rescored_map = {s["task_id"]: s for s in run_scoring([r for r in ok_results if r["task_id"] in null_ids], api_key)}
-        scored = [rescored_map.get(s["task_id"], s) for s in existing]
+        # Same resume path as a partial run: keep non-null rows, retry the rest,
+        # and flush the full file after every newly scored task.
+        print("Re-scoring null-dimension tasks (checkpointed)...")
+        scored = run_scoring(
+            ok_results, api_key,
+            checkpoint_path=scores_path, base_dir=base_dir, run_id=run_id,
+        )
         write_outputs(scored, run_id, base_dir)
-        print(f"  Merged scores written to {scores_path}")
+        left = sum(1 for s in scored if s.get("score_coverage") is None)
+        print(f"  Merged scores written to {scores_path} ({left} nulls remain)")
 
-    elif scores_path.exists() and not args.skip_scoring:
+    elif args.skip_scoring and scores_path.exists():
         print(f"Scores already exist — loading: {scores_path}")
         scored = [json.loads(l) for l in open(scores_path) if l.strip()]
 
     else:
-        print("Scoring responses with DeepSeek...")
-        scored = run_scoring(ok_results, api_key)
-        write_outputs(scored, run_id, base_dir)
-        print(f"  Scores written to {scores_path}")
+        # Resume if a partial file is present; only skip the API loop when every
+        # ok task already has a non-null coverage score.
+        have = 0
+        if scores_path.exists():
+            have = sum(
+                1 for l in open(scores_path)
+                if l.strip() and json.loads(l).get("score_coverage") is not None
+            )
+        if have >= len(ok_results) and not args.skip_scoring:
+            print(f"Scores complete ({have}/{len(ok_results)}) — loading: {scores_path}")
+            scored = [json.loads(l) for l in open(scores_path) if l.strip()]
+        else:
+            print(f"Scoring responses with DeepSeek... ({have}/{len(ok_results)} with non-null coverage on disk)")
+            scored = run_scoring(
+                ok_results, api_key,
+                checkpoint_path=scores_path, base_dir=base_dir, run_id=run_id,
+            )
+            write_outputs(scored, run_id, base_dir)
+            print(f"  Scores written to {scores_path}")
 
     print("Generating plots...")
     plot_dir = make_plots(scored, run_id, base_dir)

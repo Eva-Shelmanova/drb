@@ -48,6 +48,52 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
         slug="anthropic/claude-opus-4",
         provider="anthropic",
     ),
+    # --- New models for testing 2026-08-13 ---
+    "z-ai/glm-5.2": ModelConfig(
+        slug="z-ai/glm-5.2",
+        provider="z-ai",
+        max_tokens=16000,
+    ),
+    "moonshotai/kimi-k2.6": ModelConfig(
+        slug="moonshotai/kimi-k2.6",
+        provider="moonshotai",
+        max_tokens=16000,
+    ),
+    "deepseek/deepseek-v4-pro-0813": ModelConfig(
+        slug="deepseek/deepseek-v4-pro-0813",
+        provider="deepseek",
+        max_tokens=16000,
+    ),
+    "deepseek/deepseek-v4-flash-0731": ModelConfig(
+        slug="deepseek/deepseek-v4-flash-0731",
+        provider="deepseek",
+        max_tokens=16000,
+    ),
+    "minimax/minimax-m3": ModelConfig(
+        slug="minimax/minimax-m3",
+        provider="minimax",
+        max_tokens=16000,
+    ),
+    "qwen/qwen3.7-max": ModelConfig(
+        slug="qwen/qwen3.7-max",
+        provider="qwen",
+        max_tokens=16000,
+    ),
+    "thinkingmachines/inkling": ModelConfig(
+        slug="thinkingmachines/inkling",
+        provider="thinkingmachines",
+        max_tokens=16000,
+    ),
+    "meituan/longcat-2.0": ModelConfig(
+        slug="meituan/longcat-2.0",
+        provider="meituan",
+        max_tokens=16000,
+    ),
+    "google/gemini-3.1-pro-preview": ModelConfig(
+        slug="google/gemini-3.1-pro-preview",
+        provider="google",
+        max_tokens=16000,
+    ),
     # --- do NOT use: same model as claude-opus-4.8 but 3× price ---
     # "anthropic/claude-opus-4.8-fast": priority-queue variant, avoid
     # --- retired / removed from OpenRouter ---
